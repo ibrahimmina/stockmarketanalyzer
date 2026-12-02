@@ -20,6 +20,7 @@ import datetime as dt
 import html
 import os
 import smtplib
+import socket
 import ssl
 import sys
 from email.message import EmailMessage
@@ -74,13 +75,65 @@ def parse_news(item):
     }
 
 
+# ---------------------------------------------------------------- turning points
+LOOKBACK = 60          # sessions used to find the peak
+FALL_PCT = 10.0        # peak-falling: latest close at least this far under the peak
+RISE_PCT = 8.0         # trough-rising: latest close at least this far above the low
+DEEP_PCT = 20.0        # trough-rising: the low was at least this far under the peak
+FRESH_LOW = 5          # trough-rising: the low was set within this many sessions
+
+
+def sma(vals, n):
+    return sum(vals[-n:]) / n if len(vals) >= n else None
+
+
+def ema(vals, n):
+    if len(vals) < n:
+        return None
+    k = 2 / (n + 1)
+    e = sum(vals[:n]) / n
+    for v in vals[n:]:
+        e = v * k + e * (1 - k)
+    return e
+
+
+def analyze_turning(closes, dates):
+    """Peak-then-falling and trough-then-rising screen from daily closes, plus
+    EMA 20/50, SMA 50/200 and Bollinger Bands (20, 2 sigma). Pure function."""
+    n = len(closes)
+    if n < 20:
+        return None
+    w0 = max(0, n - LOOKBACK)
+    win = closes[w0:]
+    hi_i = max(range(len(win)), key=lambda i: win[i])
+    lo_i = min(range(hi_i, len(win)), key=lambda i: win[i])   # lowest close after the peak
+    hi, lo, last = win[hi_i], win[lo_i], win[-1]
+    drop = (lo / hi - 1) * 100
+    bounce = (last / lo - 1) * 100
+    since_low = len(win) - 1 - lo_i
+    if since_low <= FRESH_LOW and drop <= -DEEP_PCT and bounce >= RISE_PCT:
+        sig = "trough_rising"
+    elif last <= hi * (1 - FALL_PCT / 100) and bounce < RISE_PCT:
+        sig = "peak_falling"
+    else:
+        sig = "none"
+    m20 = sma(closes, 20)
+    sd = (sum((v - m20) ** 2 for v in closes[-20:]) / 20) ** 0.5
+    up, lowb = m20 + 2 * sd, m20 - 2 * sd
+    return dict(signal=sig, peak=hi, peak_date=dates[w0 + hi_i], trough=lo, trough_date=dates[w0 + lo_i],
+                drop=drop, bounce=bounce, last=last, sessions=n,
+                ema20=ema(closes, 20), ema50=ema(closes, 50), sma50=sma(closes, 50), sma200=sma(closes, 200),
+                bb_up=up, bb_mid=m20, bb_low=lowb,
+                bb_pos=(last - lowb) / (up - lowb) * 100 if up > lowb else None)
+
+
 def get_holding(pos):
     sym = pos["ticker"]
     out = dict(pos, name=sym, price=None, change=None, as_of=None, rating=None,
                target=None, analysts=None, pe=None, news=[], error=None)
     try:
         t = yf.Ticker(sym)
-        hist = t.history(period="7d", interval="1d", auto_adjust=False)
+        hist = t.history(period="1y", interval="1d", auto_adjust=False)
         hist = hist.dropna(subset=["Close"])
         if hist.empty:
             out["error"] = "no price data"
@@ -90,6 +143,8 @@ def get_holding(pos):
         if len(hist) > 1:
             prev = float(hist["Close"].iloc[-2])
             out["change"] = (out["price"] / prev - 1) * 100 if prev else None
+        out["turn"] = analyze_turning(hist["Close"].astype(float).tolist(),
+                                      [d.date().isoformat() for d in hist.index])
     except Exception as exc:  # network or parsing problem
         out["error"] = str(exc)[:120]
         return out
@@ -212,6 +267,35 @@ def render(holdings, trending, now):
                  f'<div style="{FONT}font-size:11px;color:{C["muted"]};margin-top:8px">Prices are daily bars from Yahoo Finance; '
                  f'the date under each price is the bar it comes from.</div>')
 
+    def vs(px, ref):
+        return f'{(px / ref - 1) * 100:+.1f}%' if ref else "n/a"
+
+    SIG = {"trough_rising": ("Trough, rising", C["gain"]), "peak_falling": ("Peak, falling", C["loss"]),
+           "none": ("No turn", C["muted"])}
+    tr = ("<tr>" + th("Holding", True) + th("Signal", True) + th("Peak") + th("Trough") + th("Peak to trough")
+          + th("Off trough") + th("vs SMA 50") + th("vs SMA 200") + th("EMA 20/50") + th("Bollinger %B") + "</tr>")
+    for h in holdings:
+        a = h.get("turn")
+        if not a:
+            tr += "<tr>" + td(f'<b>{esc(h["ticker"])}</b>', True) + td("not enough history", True, f"color:{C['muted']}") + "</tr>"
+            continue
+        lab, col = SIG[a["signal"]]
+        cross = "n/a" if a["ema50"] is None else ("20 above 50" if a["ema20"] > a["ema50"] else "20 below 50")
+        bpos = f'{a["bb_pos"]:.0f}%' if a["bb_pos"] is not None else "n/a"
+        tr += ("<tr>" + td(f'<b>{esc(h["ticker"])}</b>', True)
+               + td(f'<b style="color:{col}">{lab}</b>', True)
+               + td(f'{usd(a["peak"])}<br><span style="color:{C["muted"]};font-size:11px">{a["peak_date"]}</span>', False, MONO)
+               + td(f'{usd(a["trough"])}<br><span style="color:{C["muted"]};font-size:11px">{a["trough_date"]}</span>', False, MONO)
+               + td(pct(a["drop"]), False, MONO + f"color:{C['loss']}")
+               + td(pct(a["bounce"]), False, MONO + f"color:{color(a['bounce'])}")
+               + td(vs(a["last"], a["sma50"]), False, MONO) + td(vs(a["last"], a["sma200"]), False, MONO)
+               + td(cross, False, MONO) + td(bpos, False, MONO) + "</tr>")
+    turning = (f'<table width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse">{tr}</table>'
+               f'<div style="{FONT}font-size:11px;color:{C["muted"]};margin-top:8px">Peak is the highest close in the last {LOOKBACK} sessions. '
+               f'Peak, falling: close at least {FALL_PCT:g}% under the peak with under {RISE_PCT:g}% bounce off the low. '
+               f'Trough, rising: low set in the last {FRESH_LOW} sessions, at least {DEEP_PCT:g}% under the peak, and a bounce of {RISE_PCT:g}% or more. '
+               f'Bollinger %B: 0% is the lower band, 100% the upper. A screen of price action, not advice.</div>')
+
     news = ""
     for h in holdings:
         label = (h["rating"] or "n/a").replace("_", " ").title()
@@ -253,6 +337,7 @@ def render(holdings, trending, now):
             f'<div style="{FONT}font-size:12px;color:{C["muted"]}">Daily update · {stamp}</div>'
             + section("Unrealized P/L", kpi)
             + section("Positions", positions)
+            + section("Turning points: peaks falling, troughs rising", turning)
             + section("News and analyst ratings", news)
             + (section("Most active stocks", trend) if trend else "")
             + '</td></tr></table></td></tr></table>')
@@ -261,30 +346,57 @@ def render(holdings, trending, now):
 
 
 # --------------------------------------------------------------------- mail
+def clean_env(name):
+    """Read a secret and strip the mistakes people make when pasting it:
+    spaces, newlines and surrounding quotes."""
+    return (os.environ.get(name) or "").strip().strip("\"'").strip()
+
+
+def clean_host(raw):
+    """smtp.gmail.com, even if the secret was pasted as smtps://smtp.gmail.com:465/."""
+    host = raw
+    for prefix in ("smtps://", "smtp://", "https://", "http://"):
+        if host.lower().startswith(prefix):
+            host = host[len(prefix):]
+    host = host.split("/")[0]
+    port = None
+    if ":" in host:
+        host, port = host.rsplit(":", 1)
+    return host.strip(), port
+
+
 def send_email(subject, html_body):
     need = ["SMTP_HOST", "SMTP_USER", "SMTP_PASS", "MAIL_TO"]
-    missing = [k for k in need if not os.environ.get(k)]
+    missing = [k for k in need if not clean_env(k)]
     if missing:
         sys.exit(f"Missing secrets: {', '.join(missing)}")
-    host = os.environ["SMTP_HOST"]
-    port = int(os.environ.get("SMTP_PORT") or 465)
-    user = os.environ["SMTP_USER"]
+    host, host_port = clean_host(clean_env("SMTP_HOST"))
+    port = int(clean_env("SMTP_PORT") or host_port or 465)
+    user = clean_env("SMTP_USER")
+    password = clean_env("SMTP_PASS")
     msg = EmailMessage()
     msg["Subject"] = subject
-    msg["From"] = os.environ.get("MAIL_FROM") or user
-    msg["To"] = os.environ["MAIL_TO"]
+    msg["From"] = clean_env("MAIL_FROM") or user
+    msg["To"] = clean_env("MAIL_TO")
     msg.set_content("This email needs an HTML-capable mail client.")
     msg.add_alternative(html_body, subtype="html")
     ctx = ssl.create_default_context()
-    if port == 465:
-        with smtplib.SMTP_SSL(host, port, context=ctx, timeout=60) as s:
-            s.login(user, os.environ["SMTP_PASS"])
-            s.send_message(msg)
-    else:
-        with smtplib.SMTP(host, port, timeout=60) as s:
-            s.starttls(context=ctx)
-            s.login(user, os.environ["SMTP_PASS"])
-            s.send_message(msg)
+    try:
+        if port == 465:
+            with smtplib.SMTP_SSL(host, port, context=ctx, timeout=60) as s:
+                s.login(user, password)
+                s.send_message(msg)
+        else:
+            with smtplib.SMTP(host, port, timeout=60) as s:
+                s.starttls(context=ctx)
+                s.login(user, password)
+                s.send_message(msg)
+    except socket.gaierror:
+        sys.exit(f"Cannot find the mail server {host!r} (port {port}). Check the SMTP_HOST secret: "
+                 "it should be just a name such as smtp.gmail.com, with no spaces, quotes or https://.")
+    except smtplib.SMTPAuthenticationError:
+        sys.exit("The mail server rejected the login. For Gmail, SMTP_PASS must be a 16-character "
+                 "app password and SMTP_USER your full address.")
 
 
 def run(portfolio="portfolio.csv", force=False, dry_run=False):
