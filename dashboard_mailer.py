@@ -3,8 +3,12 @@
 
 Runs on GitHub Actions after the US close.
 
-Sections: unrealized P/L from portfolio.csv, positions, news and analyst
-ratings per holding, and the most active stocks.
+Sections: unrealized P/L, one table of positions with signals and Fibonacci
+levels, news and analyst ratings per holding, and the most active stocks.
+
+Users and portfolios come from MongoDB when MONGODB_URI is set (one email per
+active user, built from that user's positions). Without it the script falls
+back to portfolio.csv and MAIL_TO, which is what the Colab test uses.
 
 Quotes come from Yahoo Finance through yfinance, so they are delayed and each
 one is labelled with its own date.
@@ -12,7 +16,8 @@ one is labelled with its own date.
 Usage:
     python dashboard_mailer.py            # send if it is after the close on a weekday
     python dashboard_mailer.py --force    # build and send now
-    python dashboard_mailer.py --dry-run  # write dashboard.html, send nothing
+    python dashboard_mailer.py --dry-run  # write the dashboards, send nothing
+    python dashboard_mailer.py --only me@example.com --force   # one MongoDB user
 """
 import argparse
 import csv
@@ -20,9 +25,11 @@ import datetime as dt
 import html
 import os
 import smtplib
+import re
 import socket
 import ssl
 import sys
+import time
 from email.message import EmailMessage
 from zoneinfo import ZoneInfo
 
@@ -60,6 +67,60 @@ def load_portfolio(path):
                 "buy_date": r.get("buy_date", ""),
             })
     return rows
+
+
+EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+
+def mask_email(addr):
+    """m***@gmail.com. GitHub Actions logs of a public repo are public, so logs never show full addresses."""
+    name, _, domain = (addr or "").partition("@")
+    return f"{name[:1]}***@{domain}" if domain else "***"
+
+
+def load_users_from_mongo(only=None):
+    """Active users with their positions, from MongoDB.
+
+    users:     {_id, email, name, active}
+    positions: {user_id -> users._id, ticker, shares, avg_cost, buy_date}
+    See MONGODB.md. Rows that do not validate are skipped with a warning.
+    """
+    uri = clean_env("MONGODB_URI")
+    if not uri:
+        raise MailError("MONGODB_URI is not set.")
+    from pymongo import MongoClient          # imported here so the CSV/Colab path needs no pymongo
+    client = MongoClient(uri, serverSelectionTimeoutMS=20000)
+    try:
+        db = client[clean_env("MONGODB_DB") or "portfolio_desk"]
+        query = {"active": {"$ne": False}}
+        if only:
+            query["email"] = only.strip().lower()
+        users, seen = [], set()
+        for u in db["users"].find(query, {"email": 1, "name": 1}):
+            email = str(u.get("email") or "").strip().lower()
+            if not EMAIL_RE.match(email):
+                print(f"skip user {u['_id']}: invalid email", file=sys.stderr)
+                continue
+            if email in seen:
+                print(f"skip duplicate user {mask_email(email)}", file=sys.stderr)
+                continue
+            seen.add(email)
+            users.append({"id": u["_id"], "email": email, "name": u.get("name"), "positions": []})
+        by_id = {u["id"]: u for u in users}
+        if by_id:
+            for r in db["positions"].find({"user_id": {"$in": list(by_id)}}):
+                try:
+                    pos = {"ticker": str(r["ticker"]).strip().upper(), "shares": float(r["shares"]),
+                           "avg_cost": float(r["avg_cost"]), "buy_date": str(r.get("buy_date") or "")[:10]}
+                    if not pos["ticker"] or pos["shares"] <= 0 or pos["avg_cost"] < 0:
+                        raise ValueError("non-positive shares or cost")
+                except (KeyError, TypeError, ValueError) as exc:
+                    print(f"skip position {r.get('_id')}: {exc}", file=sys.stderr)
+                    continue
+                by_id[r["user_id"]]["positions"].append(pos)
+        return users
+    finally:
+        client.close()
 
 
 # ------------------------------------------------------------------- quotes
@@ -137,7 +198,17 @@ def fib_text(a):
     return top, f"Down {dn[0]} {usd(dn[1])}"
 
 
+_MARKET = {}   # ticker -> market data, so a ticker held by many users is fetched once per run
+
+
 def get_holding(pos):
+    sym = pos["ticker"]
+    if sym not in _MARKET:
+        _MARKET[sym] = _fetch_market({"ticker": sym})
+    return {**_MARKET[sym], **pos}
+
+
+def _fetch_market(pos):
     sym = pos["ticker"]
     out = dict(pos, name=sym, price=None, change=None, as_of=None, rating=None,
                target=None, analysts=None, pe=None, news=[], error=None)
@@ -236,7 +307,7 @@ def section(title, body):
             f'color:{C["muted"]};margin-bottom:8px">{title}</div>{body}</td></tr></table>')
 
 
-def render(holdings, trending, now):
+def render(holdings, trending, now, name=None):
     priced = [h for h in holdings if h["price"] is not None]
     for h in holdings:
         h["basis"] = h["shares"] * h["avg_cost"]
@@ -333,7 +404,7 @@ def render(holdings, trending, now):
     body = (f'<table width="100%" cellpadding="0" cellspacing="0" style="background:{C["bg"]}"><tr><td align="center" style="padding:16px">'
             f'<table width="720" cellpadding="0" cellspacing="0" style="max-width:720px;width:100%"><tr><td>'
             f'<div style="{FONT}font-size:22px;font-weight:bold;color:{C["fg"]}">Portfolio Desk</div>'
-            f'<div style="{FONT}font-size:12px;color:{C["muted"]}">Daily update · {stamp}</div>'
+            f'<div style="{FONT}font-size:12px;color:{C["muted"]}">Daily update{(" for " + esc(name)) if name else ""} · {stamp}</div>'
             + section("Unrealized P/L", kpi)
             + section("Positions, signals and levels", positions)
             + section("News and analyst ratings", news)
@@ -363,73 +434,149 @@ def clean_host(raw):
     return host.strip(), port
 
 
-def send_email(subject, html_body):
-    need = ["SMTP_HOST", "SMTP_USER", "SMTP_PASS", "MAIL_TO"]
+class MailError(Exception):
+    """A configuration or mail-server problem with a readable message."""
+
+
+def open_smtp():
+    need = ["SMTP_HOST", "SMTP_USER", "SMTP_PASS"]
     missing = [k for k in need if not clean_env(k)]
     if missing:
-        sys.exit(f"Missing secrets: {', '.join(missing)}")
+        raise MailError(f"Missing secrets: {', '.join(missing)}")
     host, host_port = clean_host(clean_env("SMTP_HOST"))
     port = int(clean_env("SMTP_PORT") or host_port or 465)
-    user = clean_env("SMTP_USER")
-    password = clean_env("SMTP_PASS")
-    msg = EmailMessage()
-    msg["Subject"] = subject
-    msg["From"] = clean_env("MAIL_FROM") or user
-    msg["To"] = clean_env("MAIL_TO")
-    msg.set_content("This email needs an HTML-capable mail client.")
-    msg.add_alternative(html_body, subtype="html")
     ctx = ssl.create_default_context()
     try:
         if port == 465:
-            with smtplib.SMTP_SSL(host, port, context=ctx, timeout=60) as s:
-                s.login(user, password)
-                s.send_message(msg)
+            smtp = smtplib.SMTP_SSL(host, port, context=ctx, timeout=60)
         else:
-            with smtplib.SMTP(host, port, timeout=60) as s:
-                s.starttls(context=ctx)
-                s.login(user, password)
-                s.send_message(msg)
+            smtp = smtplib.SMTP(host, port, timeout=60)
+            smtp.starttls(context=ctx)
+        smtp.login(clean_env("SMTP_USER"), clean_env("SMTP_PASS"))
+        return smtp
     except socket.gaierror:
-        sys.exit(f"Cannot find the mail server {host!r} (port {port}). Check the SMTP_HOST secret: "
-                 "it should be just a name such as smtp.gmail.com, with no spaces, quotes or https://.")
+        raise MailError(f"Cannot find the mail server {host!r} (port {port}). Check the SMTP_HOST secret: "
+                        "it should be just a name such as smtp.gmail.com, with no spaces, quotes or https://.")
     except smtplib.SMTPAuthenticationError:
-        sys.exit("The mail server rejected the login. For Gmail, SMTP_PASS must be a 16-character "
-                 "app password and SMTP_USER your full address.")
+        raise MailError("The mail server rejected the login. For Gmail, SMTP_PASS must be a 16-character "
+                        "app password and SMTP_USER your full address.")
 
 
-def run(portfolio="portfolio.csv", force=False, dry_run=False):
-    """Build the dashboard and email it. Returns the HTML, or None if skipped.
+def send_email(subject, html_body, to=None, smtp=None):
+    """Send one email. Pass an open `smtp` connection to reuse it for many recipients."""
+    to = to or clean_env("MAIL_TO")
+    if not to:
+        raise MailError("Missing recipient: set MAIL_TO, or use MongoDB users.")
+    msg = EmailMessage()
+    msg["Subject"] = subject
+    msg["From"] = clean_env("MAIL_FROM") or clean_env("SMTP_USER")
+    msg["To"] = to
+    msg.set_content("This email needs an HTML-capable mail client.")
+    msg.add_alternative(html_body, subtype="html")
+    own = smtp is None
+    smtp = smtp or open_smtp()
+    try:
+        smtp.send_message(msg)
+    finally:
+        if own:
+            try:
+                smtp.quit()
+            except Exception:
+                pass
 
-    Importable from a notebook: dashboard_mailer.run(force=True, dry_run=True).
+
+def run(portfolio="portfolio.csv", force=False, dry_run=False, source="auto", only=None):
+    """Build the dashboard(s) and email them.
+
+    source: "mongo", "csv" or "auto" (mongo when MONGODB_URI is set).
+    CSV mode returns the HTML page, or None if skipped (importable from a notebook:
+    dashboard_mailer.run(force=True, dry_run=True)). MongoDB mode returns a summary dict.
     """
     now = dt.datetime.now(NY)
     if not force and not in_send_window(now):
         print(f"{now:%a %H:%M %Z}: outside the daily send window (16:00-16:45 ET, weekdays), nothing to send.")
         return None
-
-    holdings = [get_holding(p) for p in load_portfolio(portfolio)]
-    page, pl, plp = render(holdings, get_trending(), now)
-    with open("dashboard.html", "w", encoding="utf-8") as f:
-        f.write(page)
-    subject = f"Portfolio Desk: unrealized P/L {signed_usd(pl, 0)} ({pct(plp)})"
-    print(subject)
-    if dry_run:
-        print("Dry run: wrote dashboard.html, no email sent.")
+    mongo = source == "mongo" or (source == "auto" and bool(clean_env("MONGODB_URI")))
+    if not mongo:
+        holdings = [get_holding(p) for p in load_portfolio(portfolio)]
+        page, pl, plp = render(holdings, get_trending(), now)
+        with open("dashboard.html", "w", encoding="utf-8") as f:
+            f.write(page)
+        subject = f"Portfolio Desk: unrealized P/L {signed_usd(pl, 0)} ({pct(plp)})"
+        print(subject)
+        if dry_run:
+            print("Dry run: wrote dashboard.html, no email sent.")
+            return page
+        send_email(subject, page)
+        print("Email sent.")
         return page
-    send_email(subject, page)
-    print("Email sent.")
-    return page
+
+    users = load_users_from_mongo(only)
+    print(f"{len(users)} active user(s) from MongoDB.")
+    trending = get_trending()
+    summary = {"sent": 0, "skipped": 0, "failed": 0}
+    smtp = None
+    outdir = "dashboards"
+    if dry_run:
+        os.makedirs(outdir, exist_ok=True)
+    try:
+        for n, u in enumerate(users, 1):
+            tag = f"[{n}/{len(users)}] {mask_email(u['email'])}"
+            if not u["positions"]:
+                print(f"{tag}: no positions, skipped.")
+                summary["skipped"] += 1
+                continue
+            try:
+                holdings = [get_holding(p) for p in u["positions"]]
+                page, pl, plp = render(holdings, trending, now, u.get("name"))
+                subject = f"Portfolio Desk: unrealized P/L {signed_usd(pl, 0)} ({pct(plp)})"
+                if dry_run:
+                    with open(os.path.join(outdir, f"user{n}.html"), "w", encoding="utf-8") as f:
+                        f.write(page)
+                    print(f"{tag}: dry run, wrote {outdir}/user{n}.html")
+                    summary["skipped"] += 1
+                    continue
+                if smtp is None:
+                    smtp = open_smtp()
+                try:
+                    send_email(subject, page, to=u["email"], smtp=smtp)
+                except smtplib.SMTPServerDisconnected:      # connection dropped mid-run: reconnect once
+                    smtp = open_smtp()
+                    send_email(subject, page, to=u["email"], smtp=smtp)
+                print(f"{tag}: sent.")      # no figures in the log: Actions logs of a public repo are public
+                summary["sent"] += 1
+                time.sleep(1)
+            except MailError:
+                raise                       # a mail-setup problem affects everyone: stop and report it
+            except Exception as exc:
+                print(f"{tag}: FAILED, {type(exc).__name__}: {str(exc)[:120]}", file=sys.stderr)
+                summary["failed"] += 1
+    finally:
+        if smtp is not None:
+            try:
+                smtp.quit()
+            except Exception:
+                pass
+    print(f"Done: {summary['sent']} sent, {summary['skipped']} skipped, {summary['failed']} failed.")
+    return summary
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--portfolio", default="portfolio.csv")
+    ap.add_argument("--source", choices=["auto", "mongo", "csv"], default="auto")
+    ap.add_argument("--only", help="MongoDB mode: send only to this email address")
     ap.add_argument("--force", action="store_true", help="ignore the send window")
-    ap.add_argument("--dry-run", action="store_true", help="write dashboard.html and skip the email")
+    ap.add_argument("--dry-run", action="store_true", help="write the dashboards and skip the email")
     args = ap.parse_args()
     # A run started by hand from the GitHub Actions tab always sends.
     force = args.force or os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
-    run(args.portfolio, force, args.dry_run)
+    try:
+        result = run(args.portfolio, force, args.dry_run, args.source, args.only)
+    except MailError as exc:
+        sys.exit(str(exc))
+    if isinstance(result, dict) and result["failed"]:
+        sys.exit(1)
 
 
 if __name__ == "__main__":

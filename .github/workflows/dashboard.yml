@@ -27,6 +27,9 @@ jobs:
           SMTP_PASS: ${{ secrets.SMTP_PASS }}
           MAIL_FROM: ${{ secrets.MAIL_FROM }}
           MAIL_TO: ${{ secrets.MAIL_TO }}
+          # MongoDB mode: when MONGODB_URI is set, one email per active user (MAIL_TO is then unused)
+          MONGODB_URI: ${{ secrets.MONGODB_URI }}
+          MONGODB_DB: ${{ secrets.MONGODB_DB }}
         run: python dashboard_mailer.py
       - uses: actions/upload-artifact@v4
         if: always()
