@@ -124,7 +124,17 @@ def analyze_turning(closes, dates):
                 drop=drop, bounce=bounce, last=last, sessions=n,
                 ema20=ema(closes, 20), ema50=ema(closes, 50), sma50=sma(closes, 50), sma200=sma(closes, 200),
                 bb_up=up, bb_mid=m20, bb_low=lowb,
-                bb_pos=(last - lowb) / (up - lowb) * 100 if up > lowb else None)
+                bb_pos=(last - lowb) / (up - lowb) * 100 if up > lowb else None,
+                fibs=[(f"{int(r * 1000) / 10:g}%", lo + (hi - lo) * r) for r in (0.236, 0.382, 0.5, 0.618)])
+
+
+def fib_text(a):
+    """Nearest Fibonacci retracement level above and below the last price."""
+    up = next(((n, p) for n, p in a["fibs"] if p > a["last"]), None)
+    dn = [(n, p) for n, p in a["fibs"] if p <= a["last"]]
+    dn = dn[-1] if dn else ("trough", a["trough"])
+    top = f"Up {up[0]} {usd(up[1])}" if up else "Above 61.8%"
+    return top, f"Down {dn[0]} {usd(dn[1])}"
 
 
 def get_holding(pos):
@@ -248,53 +258,42 @@ def render(holdings, trending, now):
            f'<td style="{FONT}padding:4px 0 4px 16px"><div style="font-size:12px;color:{C["muted"]}">Cost basis</div>'
            f'<div style="{MONO}font-size:20px">{usd(cb, 0)}</div></td></tr></table>')
 
-    rows = "<tr>" + th("Holding", True) + th("Shares") + th("Avg cost") + th("Last") + th("Day") + th("Value") + th("P/L") + th("Return") + "</tr>"
-    for h in holdings:
-        if h["price"] is None:
-            rows += ("<tr>" + td(f'<b>{esc(h["ticker"])}</b>', True) + td(f'{h["shares"]:g}') + td(usd(h["avg_cost"]))
-                     + td(f'no quote ({esc(h["error"])})', False, f"color:{C['warn']}") + td("") + td("") + td("") + td("") + "</tr>")
-            continue
-        day = pct(h["change"]) if h["change"] is not None else "-"
-        rows += ("<tr>"
-                 + td(f'<b>{esc(h["ticker"])}</b><br><span style="color:{C["muted"]};font-size:11px">{esc(h["name"])}</span>', True)
-                 + td(f'{h["shares"]:g}', False, MONO) + td(usd(h["avg_cost"]), False, MONO)
-                 + td(f'{usd(h["price"])}<br><span style="color:{C["muted"]};font-size:11px">{esc(h["as_of"])}</span>', False, MONO)
-                 + td(day, False, MONO + f"color:{color(h['change'] or 0)}")
-                 + td(usd(h["value"]), False, MONO)
-                 + td(signed_usd(h["pl"]), False, MONO + f"color:{color(h['pl'])}")
-                 + td(pct(h["plp"]), False, MONO + f"color:{color(h['plp'])}") + "</tr>")
-    positions = (f'<table width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse">{rows}</table>'
-                 f'<div style="{FONT}font-size:11px;color:{C["muted"]};margin-top:8px">Prices are daily bars from Yahoo Finance; '
-                 f'the date under each price is the bar it comes from.</div>')
-
-    def vs(px, ref):
-        return f'{(px / ref - 1) * 100:+.1f}%' if ref else "n/a"
-
     SIG = {"trough_rising": ("Trough, rising", C["gain"]), "peak_falling": ("Peak, falling", C["loss"]),
            "none": ("No turn", C["muted"])}
-    tr = ("<tr>" + th("Holding", True) + th("Signal", True) + th("Peak") + th("Trough") + th("Peak to trough")
-          + th("Off trough") + th("vs SMA 50") + th("vs SMA 200") + th("EMA 20/50") + th("Bollinger %B") + "</tr>")
+    sub = f'color:{C["muted"]};font-size:11px'
+    rows = ("<tr>" + th("Holding", True) + th("Day %") + th("P/L") + th("Return") + th("Signal", True) + th("Last")
+            + th("Peak") + th("Trough") + th("EMA 20/50") + th("Fibonacci") + "</tr>")
     for h in holdings:
-        a = h.get("turn")
-        if not a:
-            tr += "<tr>" + td(f'<b>{esc(h["ticker"])}</b>', True) + td("not enough history", True, f"color:{C['muted']}") + "</tr>"
+        name = f'<b>{esc(h["ticker"])}</b><br><span style="{sub}">{h["shares"]:g} sh @ {usd(h["avg_cost"])}</span>'
+        if h["price"] is None:
+            rows += ("<tr>" + td(name, True) + td(f'no quote ({esc(h["error"])})', True, f"color:{C['warn']}")
+                     + "".join(td("") for _ in range(8)) + "</tr>")
             continue
-        lab, col = SIG[a["signal"]]
-        cross = "n/a" if a["ema50"] is None else ("20 above 50" if a["ema20"] > a["ema50"] else "20 below 50")
-        bpos = f'{a["bb_pos"]:.0f}%' if a["bb_pos"] is not None else "n/a"
-        tr += ("<tr>" + td(f'<b>{esc(h["ticker"])}</b>', True)
-               + td(f'<b style="color:{col}">{lab}</b>', True)
-               + td(f'{usd(a["peak"])}<br><span style="color:{C["muted"]};font-size:11px">{a["peak_date"]}</span>', False, MONO)
-               + td(f'{usd(a["trough"])}<br><span style="color:{C["muted"]};font-size:11px">{a["trough_date"]}</span>', False, MONO)
-               + td(pct(a["drop"]), False, MONO + f"color:{C['loss']}")
-               + td(pct(a["bounce"]), False, MONO + f"color:{color(a['bounce'])}")
-               + td(vs(a["last"], a["sma50"]), False, MONO) + td(vs(a["last"], a["sma200"]), False, MONO)
-               + td(cross, False, MONO) + td(bpos, False, MONO) + "</tr>")
-    turning = (f'<table width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse">{tr}</table>'
-               f'<div style="{FONT}font-size:11px;color:{C["muted"]};margin-top:8px">Peak is the highest close in the last {LOOKBACK} sessions. '
-               f'Peak, falling: close at least {FALL_PCT:g}% under the peak with under {RISE_PCT:g}% bounce off the low. '
-               f'Trough, rising: low set in the last {FRESH_LOW} sessions, at least {DEEP_PCT:g}% under the peak, and a bounce of {RISE_PCT:g}% or more. '
-               f'Bollinger %B: 0% is the lower band, 100% the upper. A screen of price action, not advice.</div>')
+        a = h.get("turn")
+        lab, col = SIG[a["signal"]] if a else ("n/a", C["muted"])
+        if a:
+            e20, e50 = a["ema20"], a["ema50"]
+            ema_t = (f'{e20:.1f} / {e50:.1f}<br><span style="{sub}">20 {"above" if e20 > e50 else "below"} 50</span>'
+                     if e50 else "n/a")
+            f_up, f_dn = fib_text(a)
+            fib_t = f'{f_up}<br><span style="{sub}">{f_dn}</span>'
+            peak = f'{usd(a["peak"])}<br><span style="{sub}">{a["peak_date"]}</span>'
+            trough = f'{usd(a["trough"])}<br><span style="{sub}">{a["trough_date"]}</span>'
+        else:
+            ema_t = fib_t = peak = trough = "n/a"
+        day = pct(h["change"]) if h["change"] is not None else "-"
+        rows += ("<tr>" + td(name, True)
+                 + td(day, False, MONO + f"color:{color(h['change'] or 0)}")
+                 + td(signed_usd(h["pl"]), False, MONO + f"color:{color(h['pl'])}")
+                 + td(pct(h["plp"]), False, MONO + f"color:{color(h['plp'])}")
+                 + td(f'<b style="color:{col}">{lab}</b>', True)
+                 + td(f'{usd(h["price"])}<br><span style="{sub}">{esc(h["as_of"])}</span>', False, MONO)
+                 + td(peak, False, MONO) + td(trough, False, MONO) + td(ema_t, False, MONO) + td(fib_t, False, MONO) + "</tr>")
+    positions = (f'<div style="overflow-x:auto"><table width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse;min-width:640px">{rows}</table></div>'
+                 f'<div style="{FONT}font-size:11px;color:{C["muted"]};margin-top:8px">Prices are daily bars from Yahoo Finance; the date under each price is the bar it comes from. '
+                 f'Peak is the highest close in the last {LOOKBACK} sessions. Peak, falling: close at least {FALL_PCT:g}% under the peak with under {RISE_PCT:g}% bounce off the low. '
+                 f'Trough, rising: low set in the last {FRESH_LOW} sessions, at least {DEEP_PCT:g}% under the peak, bounce of {RISE_PCT:g}% or more. '
+                 f'Fibonacci levels are 23.6, 38.2, 50 and 61.8% retracements of the peak-to-trough fall. A screen of price action, not advice.</div>')
 
     news = ""
     for h in holdings:
@@ -336,8 +335,7 @@ def render(holdings, trending, now):
             f'<div style="{FONT}font-size:22px;font-weight:bold;color:{C["fg"]}">Portfolio Desk</div>'
             f'<div style="{FONT}font-size:12px;color:{C["muted"]}">Daily update · {stamp}</div>'
             + section("Unrealized P/L", kpi)
-            + section("Positions", positions)
-            + section("Turning points: peaks falling, troughs rising", turning)
+            + section("Positions, signals and levels", positions)
             + section("News and analyst ratings", news)
             + (section("Most active stocks", trend) if trend else "")
             + '</td></tr></table></td></tr></table>')
